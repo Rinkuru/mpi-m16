@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define N 1 // Размер блока матрицы и сегмента вектора.
+#define N 15000 // Размер блока матрицы и сегмента вектора.
 #define GRID 4 // Размер сети M16 по каждой координате.
 #define PROCESS_COUNT (GRID * GRID)
 #define TOTAL_SIZE (GRID * N)
@@ -429,13 +429,20 @@ int main(int argc, char **argv) {
 
 
   MPI_Barrier(MPI_COMM_WORLD);  // Внутри алгоритма барьеров нет. Только сообщения
+  // Измеряем время доставки, локального умножения и сбора результата.
+  double mpiStart = MPI_Wtime();
   distributeVector(x, y, segment, &trace);
   multiplyBlock(block, segment, partial);
   reduceRow(x, y, partial, incoming, &trace);
+  double localMpiTime = MPI_Wtime() - mpiStart;
   // Результаты находятся в процессах y=1. 
 
   // Отделяем проверку и организованный вывод от моделируемых обменов.
   MPI_Barrier(MPI_COMM_WORLD);
+  // Полное время MPI определяет процесс с наибольшей длительностью.
+  double mpiTime = 0.0;
+  MPI_Reduce(&localMpiTime, &mpiTime, 1, MPI_DOUBLE, MPI_MAX,
+             0, MPI_COMM_WORLD);
   int32_t *resultMpi = rank == 0 ? allocateInts(TOTAL_SIZE) : NULL;
   int32_t *resultRef = rank == 0 ? allocateInts(TOTAL_SIZE) : NULL;
   gatherResult(y, partial, resultMpi);
@@ -449,10 +456,21 @@ int main(int argc, char **argv) {
   int success = 1;
   if (rank == 0) {
     printf("M16: N = %d, процессов = %d\n\n", N, size);
+
+    // Засекаем только вычисление последовательного эталона на процессе 0.
+    double referenceStart = MPI_Wtime();
     sequentialReference(resultRef);
+    double referenceTime = MPI_Wtime() - referenceStart;
+
     int resultOk = printAndCheckResult(resultMpi, resultRef);
     int traceOk = printAndCheckTrace(allTraces);
     success = resultOk && traceOk;
+
+    // Фактическое время в секундах выводим отдельно от модельного времени.
+    printf("\nФактическое время выполнения:\n");
+    printf("MPI (%d процессов): %.9f с\n", PROCESS_COUNT, mpiTime);
+    printf("Последовательное умножение (процесс 0): %.9f с\n",
+           referenceTime);
   }
 
   // Передаём итог проверки всем процессам для одинакового кода завершения.
