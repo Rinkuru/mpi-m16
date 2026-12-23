@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <math.h>
 #include <mpi.h>
+#include <mpi-ext.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,7 +38,7 @@
 #define LINE_COUNT ((N - 2) * (N - 2))
 #define HALO_COUNT (GHOST * LINE_COUNT)
 
-// Контрольные точки и управление логическими отказами на границе итераций.
+// Контрольные точки и управление логическими отказами на границе и внутри итераций.
 #define CHECKPOINT_PERIOD 10
 #define RESERVE_COUNT 2
 #define HEADER_SIZE 128
@@ -82,8 +83,9 @@ typedef struct {
 
 // Запланированное событие логического отказа.
 typedef struct {
-  int step;       // Отказ после завершения указанной итерации.
+  int step;       // Номер завершённой либо прерываемой итерации.
   int block;      // Логический номер блока, независимо от физического владельца.
+  int packet;     // 0 — отказ на границе; 1... — номер пакета внутри волны.
   bool consumed;  // Событие уже произошло; этот признак не откатывается.
 } FailureEvent;
 
@@ -93,6 +95,13 @@ typedef struct {
   FailureEvent *events;
   int eventCount;
 } Options;
+
+// Итог попытки итерации, согласованный в управляющем MPI_COMM_WORLD.
+// Если шаг прерван, eventIndex указывает инициатора, -1 — неизвестное событие.
+typedef struct {
+  bool completed;
+  int eventIndex;
+} IterationResult;
 
 // Размещение полей заголовка фиксировано и не зависит от выравнивания
 // C-структур. Неиспользованная часть 128-байтного заголовка зарезервирована.
@@ -123,7 +132,7 @@ enum {
 // Запуск программы и параметры.
 int main(int argc, char **argv);
 static bool parseOptions(int argc, char **argv, Options *options);
-static bool parseFailure(const char *text, FailureEvent *event);
+static bool parseFailure(const char *text, bool insideWave, FailureEvent *event);
 static int runBaseline(void);
 static int runWithRecovery(Options *options, int worldRank, int worldSize);
 static bool calculationFinished(const CheckpointState *state);
@@ -140,19 +149,19 @@ static void freeGrid(Grid *grid);
 static void initField(Grid *grid);
 
 // Одна итерация релаксации и MPI-волна.
-static float relax(Grid *grid);
+static int relax(Grid *grid, const FailureEvent *failure, bool *injected, float *eps);
 static void relaxK(Grid *grid);
-static void relaxI(Grid *grid);
+static int relaxI(Grid *grid, const FailureEvent *failure, bool *injected);
 static float relaxJ(Grid *grid);
 static Packet makePacket(int firstLine, int lineCount);
 static void packHalo(const Grid *grid, int firstLayer,
                      const Packet *packet, float *buffer);
 static void unpackHalo(Grid *grid, int firstLayer,
                        const Packet *packet, const float *buffer);
-static void exchangeInitialBoundaries(Grid *grid);
-static void receiveLeftBoundary(Grid *grid, const Packet *packet);
+static int exchangeInitialBoundaries(Grid *grid);
+static int receiveLeftBoundary(Grid *grid, const Packet *packet);
 static void relaxIPacket(Grid *grid, const Packet *packet);
-static void sendRightBoundary(Grid *grid, const Packet *packet);
+static int sendRightBoundary(Grid *grid, const Packet *packet);
 
 // Сбор поля и итоговая контрольная сумма.
 static Layer *gatherField(const Grid *grid);
@@ -197,9 +206,13 @@ static bool decodeHeader(const unsigned char header[HEADER_SIZE], const Grid *gr
 
 // Управление запуском, резервными процессами и отказами.
 static bool validateRecoveryOptions(const Options *options, int worldRank, int workerCount);
+static bool ulfmEnabled(void);
+static int findWaveFailure(const Options *options, int step);
+static bool isRevokedError(int result);
 static bool prepareCheckpointDirectory(const char *directory, int worldRank);
-static void advanceRecoveryIteration(Grid *grid, MPI_Comm workComm,
-                                     CheckpointState *state, int root);
+static IterationResult advanceRecoveryIteration(Grid *grid, MPI_Comm workComm,
+                                               CheckpointState *state, int root,
+                                               const Options *options);
 static bool createWorkers(int worldRank, int workerCount, const int *blockOwners,
                           MPI_Comm *workComm, Grid *grid);
 static void releaseWorkers(MPI_Comm *workComm, Grid *grid);
@@ -375,9 +388,9 @@ static void unpackHalo(Grid *grid, int firstLayer,
 // Значения с большими индексами i должны оставаться в состоянии после прохода k.
 // Каждый ранг посылает первые четыре собственных слоя влево
 // и получает первые четыре слоя правого соседа в свою правую область копий.
-static void exchangeInitialBoundaries(Grid *grid) {
+static int exchangeInitialBoundaries(Grid *grid) {
   if (grid->size == 1) {
-    return;
+    return MPI_SUCCESS;
   }
 
   Packet allLines = makePacket(0, LINE_COUNT);
@@ -387,29 +400,34 @@ static void exchangeInitialBoundaries(Grid *grid) {
 
   // Парный вызов завершает обе операции до вычисления i-прохода.
   // Для отсутствующего соседа используется MPI_PROC_NULL.
-  MPI_Sendrecv(grid->sendBuffer, HALO_COUNT, MPI_FLOAT,
-               grid->leftRank, TAG_INITIAL_BOUNDARY,
-               grid->recvBuffer, HALO_COUNT, MPI_FLOAT,
-               grid->rightRank, TAG_INITIAL_BOUNDARY,
-               grid->comm, MPI_STATUS_IGNORE);
+  int result = MPI_Sendrecv(grid->sendBuffer, HALO_COUNT, MPI_FLOAT,
+                            grid->leftRank, TAG_INITIAL_BOUNDARY,
+                            grid->recvBuffer, HALO_COUNT, MPI_FLOAT,
+                            grid->rightRank, TAG_INITIAL_BOUNDARY,
+                            grid->comm, MPI_STATUS_IGNORE);
 
-  if (grid->rightRank != MPI_PROC_NULL) {
+  if (result == MPI_SUCCESS && grid->rightRank != MPI_PROC_NULL) {
     unpackHalo(grid, GHOST + grid->ownedLayerCount, &allLines, grid->recvBuffer);
   }
+  return result;
 }
 
 // Перед вычислением пакета нужны значения с меньшими i после обработки соседом.
 // Точки вне области обновления при этом сохраняют своё значение.
 // Получаем границу слева в локальные слои 0...GHOST-1.
-static void receiveLeftBoundary(Grid *grid, const Packet *packet) {
+static int receiveLeftBoundary(Grid *grid, const Packet *packet) {
   if (grid->leftRank == MPI_PROC_NULL) {
-    return;
+    return MPI_SUCCESS;
   }
 
   int count = GHOST * packet->lineCount;
-  MPI_Recv(grid->recvBuffer, count, MPI_FLOAT,
-           grid->leftRank, TAG_UPDATED_BOUNDARY, grid->comm, MPI_STATUS_IGNORE);
-  unpackHalo(grid, 0, packet, grid->recvBuffer);
+  int result = MPI_Recv(grid->recvBuffer, count, MPI_FLOAT,
+                        grid->leftRank, TAG_UPDATED_BOUNDARY, grid->comm, MPI_STATUS_IGNORE);
+  // После отзыва коммуникатора содержимое буфера приёма не используется.
+  if (result == MPI_SUCCESS) {
+    unpackHalo(grid, 0, packet, grid->recvBuffer);
+  }
+  return result;
 }
 
 // Вычисляем собственный отрезок каждой линии пакета.
@@ -438,9 +456,9 @@ static void relaxIPacket(Grid *grid, const Packet *packet) {
 // После расчёта пакета передаём правому соседу последние четыре
 // собственных слоя. У крайнего правого процесса отправки нет.
 // MPI_Ssend завершает синхронную передачу до повторного использования буфера.
-static void sendRightBoundary(Grid *grid, const Packet *packet) {
+static int sendRightBoundary(Grid *grid, const Packet *packet) {
   if (grid->rightRank == MPI_PROC_NULL) {
-    return;
+    return MPI_SUCCESS;
   }
 
   int count = GHOST * packet->lineCount;
@@ -448,14 +466,14 @@ static void sendRightBoundary(Grid *grid, const Packet *packet) {
   // Поэтому последние GHOST собственных слоёв начинаются с ownedLayerCount.
   int firstLayer = grid->ownedLayerCount;
   packHalo(grid, firstLayer, packet, grid->sendBuffer);
-  MPI_Ssend(grid->sendBuffer, count, MPI_FLOAT,
-            grid->rightRank, TAG_UPDATED_BOUNDARY, grid->comm);
+  return MPI_Ssend(grid->sendBuffer, count, MPI_FLOAT,
+                   grid->rightRank, TAG_UPDATED_BOUNDARY, grid->comm);
 }
 
 // Второй проход: пакеты независимых линий движутся волной слева направо.
 // Все ранги обрабатывают пакеты в одном порядке. Пока следующий ранг считает
 // полученный пакет, предыдущий может начинать свой следующий пакет.
-static void relaxI(Grid *grid) {
+static int relaxI(Grid *grid, const FailureEvent *failure, bool *injected) {
   int packetSize = min(PACKET_LINES, LINE_COUNT);
 
   for (int firstLine = 0; firstLine < LINE_COUNT; firstLine += packetSize) {
@@ -463,10 +481,39 @@ static void relaxI(Grid *grid) {
     int lineCount = min(packetSize, LINE_COUNT - firstLine);
     Packet packet = makePacket(firstLine, lineCount);
 
-    receiveLeftBoundary(grid, &packet);
+    int result = receiveLeftBoundary(grid, &packet);
+    if (result != MPI_SUCCESS) {
+      return result;
+    }
     relaxIPacket(grid, &packet);
-    sendRightBoundary(grid, &packet);
+
+    // failure передаётся только текущему владельцу запланированного блока.
+    // Отказ происходит после локального расчёта, до отправки пакета соседу.
+    int packetNumber = firstLine / packetSize + 1;
+    if (failure != NULL && packetNumber == failure->packet) {
+      int worldRank;
+      MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
+      printf("WAVE_FAIL step=%d block=%d packet=%d failed_world=%d\n",
+             failure->step, grid->rank, packetNumber, worldRank);
+
+      // Отзыв неколлективный: соседние рабочие выходят из ожидающих обменов.
+      // MPI_COMM_WORLD остаётся рабочим для согласования замены.
+      result = MPIX_Comm_revoke(grid->comm);
+      if (result != MPI_SUCCESS) {
+        fprintf(stderr, "Cannot revoke working communicator: %d\n", result);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+        return result;
+      }
+      *injected = true;
+      return MPIX_ERR_REVOKED;
+    }
+
+    result = sendRightBoundary(grid, &packet);
+    if (result != MPI_SUCCESS) {
+      return result;
+    }
   }
+  return MPI_SUCCESS;
 }
 
 // Третий проход выполняется локально вдоль j.
@@ -499,15 +546,21 @@ static float relaxJ(Grid *grid) {
 
 // Одна итерация релаксации в исходном порядке k -> i -> j.
 // Все обмены волны завершаются перед определением глобальной ошибки.
-static float relax(Grid *grid) {
+static int relax(Grid *grid, const FailureEvent *failure, bool *injected, float *eps) {
+  *injected = false;
   relaxK(grid);
-  exchangeInitialBoundaries(grid);
-  relaxI(grid);
+  int result = exchangeInitialBoundaries(grid);
+  if (result != MPI_SUCCESS) {
+    return result;
+  }
+  result = relaxI(grid, failure, injected);
+  if (result != MPI_SUCCESS) {
+    return result;
+  }
   float localEps = relaxJ(grid);
-  float globalEps;
-  // Все ранги получают одинаковое значение и принимают общее решение об остановке.
-  MPI_Allreduce(&localEps, &globalEps, 1, MPI_FLOAT, MPI_MAX, grid->comm);
-  return globalEps;
+  // Если другой процесс отозвал коммуникатор, редукция тоже может вернуть
+  // MPIX_ERR_REVOKED. eps используется лишь при согласованном успехе шага.
+  return MPI_Allreduce(&localEps, eps, 1, MPI_FLOAT, MPI_MAX, grid->comm);
 }
 
 // Собираем на процессе 0 только собственные слои в глобальном порядке.
@@ -576,7 +629,11 @@ static int runBaseline(void) {
   float eps = 0.;
 
   for (int it = 1; it <= ITMAX; ++it) {
-    eps = relax(&grid);
+    bool injected;
+    if (relax(&grid, NULL, &injected, &eps) != MPI_SUCCESS) {
+      MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+      return EXIT_FAILURE;
+    }
     completed = it;
     if (eps < MAXEPS) {
       break;
@@ -601,7 +658,7 @@ static int runBaseline(void) {
   return EXIT_SUCCESS;
 }
 
-// Контрольные точки и управление логическими отказами на границе итераций.
+// Контрольные точки и управление логическими отказами на границе и внутри итераций.
 // Начальное eps=0 не означает сходимость: нужен хотя бы один полный шаг.
 static bool calculationFinished(const CheckpointState *state) {
   return state->completed >= ITMAX ||
@@ -998,8 +1055,9 @@ static CheckpointState restoreLatest(Grid *grid, const char *directory,
   return state;
 }
 
-// Формат события: номер завершённой итерации и логический блок, например 13:1.
-static bool parseFailure(const char *text, FailureEvent *event) {
+// --fail STEP:BLOCK — логический отказ после итерации.
+// --fail-wave STEP:BLOCK:PACKET — отказ перед отправкой пакета (номер с 1).
+static bool parseFailure(const char *text, bool insideWave, FailureEvent *event) {
   char *end;
   errno = 0;
   long step = strtol(text, &end, 10);
@@ -1009,12 +1067,29 @@ static bool parseFailure(const char *text, FailureEvent *event) {
   const char *blockText = end + 1;
   errno = 0;
   long block = strtol(blockText, &end, 10);
-  if (errno || end == blockText || *end != '\0' || block < 0 || block > INT_MAX) {
+  if (errno || end == blockText || block < 0 || block > INT_MAX) {
+    return false;
+  }
+
+  long packet = 0;
+  if (insideWave) {
+    if (*end != ':') {
+      return false;
+    }
+    const char *packetText = end + 1;
+    errno = 0;
+    packet = strtol(packetText, &end, 10);
+    if (errno || end == packetText || packet < 1 || packet > INT_MAX) {
+      return false;
+    }
+  }
+  if (*end != '\0') {
     return false;
   }
 
   event->step = (int)step;
   event->block = (int)block;
+  event->packet = (int)packet;
   event->consumed = false;
   return true;
 }
@@ -1030,9 +1105,11 @@ static bool parseOptions(int argc, char **argv, Options *options) {
           strlen(options->directory) > PATH_MAX - 80) {
         return false;
       }
-    } else if (strcmp(argv[i], "--fail") == 0 && i + 1 < argc) {
+    } else if ((strcmp(argv[i], "--fail") == 0 ||
+                strcmp(argv[i], "--fail-wave") == 0) && i + 1 < argc) {
+      bool insideWave = strcmp(argv[i], "--fail-wave") == 0;
       FailureEvent *event = &options->events[options->eventCount++];
-      if (!parseFailure(argv[++i], event)) {
+      if (!parseFailure(argv[++i], insideWave, event)) {
         return false;
       }
       for (int previous = 0; previous < options->eventCount - 1; ++previous) {
@@ -1066,7 +1143,10 @@ static bool createWorkers(int worldRank, int workerCount, const int *blockOwners
                  block == MPI_UNDEFINED ? 0 : block, workComm);
   bool ok = true;
   if (*workComm != MPI_COMM_NULL) {
-    ok = initGrid(grid, *workComm);
+    // Каждый новый рабочий коммуникатор должен возвращать ошибки MPI,
+    // иначе стандартный обработчик завершит всё приложение при отзыве.
+    ok = MPI_Comm_set_errhandler(*workComm, MPI_ERRORS_RETURN) == MPI_SUCCESS &&
+         initGrid(grid, *workComm);
   }
   return allSucceeded(MPI_COMM_WORLD, ok);
 }
@@ -1076,7 +1156,10 @@ static bool createWorkers(int worldRank, int workerCount, const int *blockOwners
 static void releaseWorkers(MPI_Comm *workComm, Grid *grid) {
   if (*workComm != MPI_COMM_NULL) {
     freeGrid(grid);
-    MPI_Comm_free(workComm);
+    if (MPI_Comm_free(workComm) != MPI_SUCCESS) {
+      fprintf(stderr, "Cannot free working communicator\n");
+      MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
   }
 }
 
@@ -1097,7 +1180,7 @@ static int detectFailure(const Options *options, int worldRank,
   int localEvent = 0;
   for (int i = 0; i < options->eventCount; ++i) {
     const FailureEvent *event = &options->events[i];
-    if (!event->consumed && event->step == completed &&
+    if (!event->consumed && event->packet == 0 && event->step == completed &&
         blockOwners[event->block] == worldRank) {
       localEvent = i + 1;
     }
@@ -1117,14 +1200,35 @@ static bool validateRecoveryOptions(const Options *options, int worldRank,
                ITMAX >= 1 && PACKET_LINES >= 1 &&
                (workerCount == 1 || N / workerCount >= GHOST);
 
+  bool needUlfm = false;
   for (int i = 0; i < options->eventCount; ++i) {
-    if (options->events[i].block >= workerCount) {
+    const FailureEvent *event = &options->events[i];
+    if (event->block >= workerCount) {
       valid = false;
     }
+    if (event->packet > 0) {
+      needUlfm = true;
+      if (valid) {
+        int packetSize = min(PACKET_LINES, LINE_COUNT);
+        int packetCount = (LINE_COUNT + packetSize - 1) / packetSize;
+        if (event->packet > packetCount) {
+          valid = false;
+        }
+      }
+    }
+  }
+  // ULFM должен быть активирован при запуске, а не только присутствовать
+  // в собранной библиотеке. Иначе revoke не обеспечит выход из обменов.
+  if (needUlfm && !allSucceeded(MPI_COMM_WORLD, ulfmEnabled())) {
+    if (worldRank == 0) {
+      fprintf(stderr, "--fail-wave requires Open MPI with --with-ft ulfm\n");
+    }
+    return false;
   }
   bool globallyValid = allSucceeded(MPI_COMM_WORLD, valid);
   if (!globallyValid && worldRank == 0) {
-    fprintf(stderr, "Invalid checkpoint configuration (two reserve ranks required)\n");
+    fprintf(stderr, "Invalid checkpoint configuration (check worker/reserve count, "
+                    "grid size, failure block and packet ranges)\n");
   }
   return globallyValid;
 }
@@ -1143,28 +1247,112 @@ static bool prepareCheckpointDirectory(const char *directory, int worldRank) {
   return directoryCreated != 0;
 }
 
-// Один полный вычислительный шаг в режиме с резервами.
-// Рабочие выполняют проходы k, i, j, остальные ранги ждут управляющего обмена.
-static void advanceRecoveryIteration(Grid *grid, MPI_Comm workComm,
-                                     CheckpointState *state, int root) {
+// Open MPI 5.0.9 предоставляет атрибут MPIX_FT для исходного коммуникатора;
+// он показывает, включена ли поддержка ULFM при запуске приложения.
+static bool ulfmEnabled(void) {
+  int *enabled = NULL;
+  int found = 0;
+  return MPI_Comm_get_attr(MPI_COMM_WORLD, MPIX_FT, &enabled, &found) == MPI_SUCCESS &&
+         found && enabled != NULL && *enabled != 0;
+}
+
+// У всех исходных рангов одинаковый список событий. Сам отказ может
+// инициировать только текущий владелец указанного логического блока.
+static int findWaveFailure(const Options *options, int step) {
+  for (int i = 0; i < options->eventCount; ++i) {
+    const FailureEvent *event = &options->events[i];
+    if (!event->consumed && event->packet > 0 && event->step == step) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static bool isRevokedError(int result) {
+  int errorClass;
+  return MPI_Error_class(result, &errorClass) == MPI_SUCCESS &&
+         errorClass == MPIX_ERR_REVOKED;
+}
+
+// Попытка полного вычислительного шага с резервами. Сначала все физические
+// ранги согласуют успех или факт прерывания. Только при успехе распространяем
+// eps и увеличиваем completed — иначе частичный шаг считается отброшенным.
+static IterationResult advanceRecoveryIteration(Grid *grid, MPI_Comm workComm,
+                                               CheckpointState *state, int root,
+                                               const Options *options) {
+  int attempt = state->completed + 1;
+  int plannedEvent = findWaveFailure(options, attempt);
   double localSeconds = 0.;
+  float eps = 0.;
+  bool injected = false;
+  int result = MPI_SUCCESS;
+
   if (workComm != MPI_COMM_NULL) {
-    double iterationStart = MPI_Wtime();
-    state->eps = relax(grid);
-    localSeconds = MPI_Wtime() - iterationStart;
+    const FailureEvent *failure = NULL;
+    if (plannedEvent >= 0 && grid->rank == options->events[plannedEvent].block) {
+      failure = &options->events[plannedEvent];
+    }
+    double start = MPI_Wtime();
+    result = relax(grid, failure, &injected, &eps);
+    localSeconds = MPI_Wtime() - start;
+
+    if (result != MPI_SUCCESS) {
+      // В согласованном логическом режиме ожидается только отзыв workComm.
+      // Реальная гибель MPI-ранга требует иного восстановления MPI_COMM_WORLD.
+      if (!isRevokedError(result)) {
+        fprintf(stderr, "Unexpected MPI error at step %d block %d: %d\n",
+                attempt, grid->rank, result);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+      }
+      int worldRank;
+      MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
+      printf("WAVE_ABORT step=%d block=%d world=%d error=MPIX_ERR_REVOKED\n",
+             attempt, grid->rank, worldRank);
+    }
   }
 
-  // Рабочее значение eps становится известно резервным и выбывшим рангам.
-  // root — физический владелец логического блока 0, а не всегда мировой ранг 0.
-  MPI_Bcast(&state->eps, 1, MPI_FLOAT, root, MPI_COMM_WORLD);
+  // Прерванные рабочие и резервы встречаются на управляющем коммуникаторе.
+  // Только инициатор передаёт i+1; остальные сообщают 0.
+  // Сумма также подсчитывает число рабочих, получивших ошибку отзыва.
+  int local[3] = {result != MPI_SUCCESS, injected ? plannedEvent + 1 : 0, injected};
+  int global[3];
+  MPI_Allreduce(local, global, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 
-  // localSeconds=0 у нерабочих рангов, так что максимум — время самого
-  // медленного рабочего. После общего согласия увеличиваем номер шага.
+  if (global[0] != 0 || global[2] != 0) {
+    int eventIndex = -1;
+    if (global[2] == 1 && plannedEvent >= 0 &&
+        global[1] == plannedEvent + 1 && global[0] > 0) {
+      eventIndex = plannedEvent;
+    }
+    if (eventIndex >= 0) {
+      int worldRank;
+      MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
+      if (worldRank == 0) {
+        printf("WAVE_INTERRUPTED step=%d completed=%d revoked_workers=%d\n",
+               attempt, state->completed, global[0]);
+      }
+    }
+    IterationResult interrupted = {.completed = false, .eventIndex = eventIndex};
+    return interrupted;
+  }
+
+  // Если событие было запланировано на этот шаг, его отсутствие означает,
+  // что инъекция не выполнилась. Не считаем такой шаг успешным тестом отказа.
+  if (plannedEvent >= 0) {
+    IterationResult unexpected = {.completed = false, .eventIndex = -1};
+    return unexpected;
+  }
+
+  // Лишь после единого решения об успехе можно использовать eps и время.
+  MPI_Bcast(&eps, 1, MPI_FLOAT, root, MPI_COMM_WORLD);
   double iterationSeconds;
   MPI_Allreduce(&localSeconds, &iterationSeconds, 1, MPI_DOUBLE, MPI_MAX,
                 MPI_COMM_WORLD);
+  state->eps = eps;
   state->computeSeconds += iterationSeconds;
   ++state->completed;
+  IterationResult completed = {.completed = true, .eventIndex = -1};
+  return completed;
 }
 
 // Главный сценарий отказоустойчивости. Все исходные ранги выполняют
@@ -1228,11 +1416,23 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
 
   while (!calculationFinished(&state)) {
     // 1. Вычисляем полный шаг и согласуем состояние всех исходных рангов.
-    advanceRecoveryIteration(&grid, workComm, &state, blockOwners[0]);
+    IterationResult iteration = advanceRecoveryIteration(&grid, workComm, &state,
+                                                          blockOwners[0], options);
 
-    // 2. Проверка отказа выполняется после завершения обменов волны
-    // и редукции eps. На этой границе можно безопасно сменить состав рабочих.
-    int eventIndex = detectFailure(options, worldRank, blockOwners, state.completed);
+    // 2. Если волна прервана, событие уже согласовано в MPI_COMM_WORLD.
+    // В обычной завершённой итерации проверяем только отказы на её границе.
+    // В обоих случаях блокирующие операции старой рабочей группы завершились.
+    int eventIndex = iteration.completed ?
+                     detectFailure(options, worldRank, blockOwners, state.completed) :
+                     iteration.eventIndex;
+    if (!iteration.completed && eventIndex < 0) {
+      if (worldRank == 0) {
+        fprintf(stderr, "Cannot identify planned wave failure at step=%d\n",
+                state.completed + 1);
+      }
+      success = false;
+      break;
+    }
     if (eventIndex >= 0) {
       FailureEvent *event = &options->events[eventIndex];
       // При восстановлении поле и номер шага откатываются, а признак consumed
@@ -1243,7 +1443,7 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
       if (nextReserveRank == worldSize) {
         if (worldRank == 0) {
           fprintf(stderr, "NO_RESERVE step=%d block=%d failed_world=%d\n",
-                  state.completed, event->block, failedRank);
+                  event->step, event->block, failedRank);
         }
         success = false;
         break;
@@ -1254,11 +1454,12 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
       int replacement = nextReserveRank++;
       if (worldRank == 0) {
         printf("FAIL step=%d block=%d failed_world=%d replacement_world=%d\n",
-               state.completed, event->block, failedRank, replacement);
+               event->step, event->block, failedRank, replacement);
       }
 
-      // Все старые рабочие, включая логически отказавший ранг, уже закончили
-      // обмены текущей итерации. Освобождаем рабочий коммуникатор и память.
+      // Все старые рабочие вышли из блокирующих вызовов, нормально или
+      // с MPIX_ERR_REVOKED, и согласовали событие в управляющей группе.
+      // Освобождаем старый рабочий коммуникатор и локальное поле.
       releaseWorkers(&workComm, &grid);
       // Меняем физического владельца, сохраняя номер логического блока.
       // При пересоздании workComm его место в волне останется прежним.
@@ -1353,8 +1554,8 @@ int main(int argc, char **argv) {
     result = options.directory == NULL ? runBaseline() :
              runWithRecovery(&options, rank, size);
   } else if (rank == 0) {
-    fprintf(stderr, "Usage: %s [--checkpoint-dir NEW_DIRECTORY [--fail STEP:BLOCK]...]\n",
-            argv[0]);
+    fprintf(stderr, "Usage: %s [--checkpoint-dir NEW_DIRECTORY [--fail STEP:BLOCK] "
+                    "[--fail-wave STEP:BLOCK:PACKET]...]\n", argv[0]);
   }
 
   free(options.events);
