@@ -37,6 +37,14 @@
 #define LINE_COUNT ((N - 2) * (N - 2))
 #define HALO_COUNT (GHOST * LINE_COUNT)
 
+// Контрольные точки и управление логическими отказами на границе итераций.
+#define CHECKPOINT_PERIOD 10
+#define RESERVE_COUNT 2
+#define HEADER_SIZE 128
+#define CHECKPOINT_VERSION 1
+#define FLOAT32_LE 1
+#define CHECKSUM_CRC32 1
+
 typedef float Layer[N][N];
 
 // Пакет охватывает непрерывный диапазон внутренних линий.
@@ -64,6 +72,140 @@ typedef struct {
   float *sendBuffer;
   float *recvBuffer;
 } Grid;
+
+// Согласованное вычислительное состояние. При откате восстанавливается из файла.
+typedef struct {
+  int completed;          // Последний завершённый шаг; 0 — начальное состояние.
+  float eps;              // Глобальный максимум изменения на последнем проходе j.
+  double computeSeconds;  // Суммарное время вычислений до сохранённого шага.
+} CheckpointState;
+
+// Запланированное событие логического отказа.
+typedef struct {
+  int step;       // Отказ после завершения указанной итерации.
+  int block;      // Логический номер блока, независимо от физического владельца.
+  bool consumed;  // Событие уже произошло; этот признак не откатывается.
+} FailureEvent;
+
+// Параметры запуска. directory == NULL означает обычный MPI-расчёт.
+typedef struct {
+  const char *directory;  // Новый каталог контрольных точек.
+  FailureEvent *events;
+  int eventCount;
+} Options;
+
+// Размещение полей заголовка фиксировано и не зависит от выравнивания
+// C-структур. Неиспользованная часть 128-байтного заголовка зарезервирована.
+enum {
+  H_VERSION = 8,
+  H_HEADER_SIZE = 12,
+  H_COMPLETE = 16,
+  H_N = 20,
+  H_WORKERS = 24,
+  H_STEP = 28,
+  H_ITMAX = 32,
+  H_PACKET_LINES = 36,
+  H_MAXEPS = 40,
+  H_EPS = 44,
+  H_TIME = 48,
+  H_VALUES = 56,
+  H_PAYLOAD_BYTES = 64,
+  H_CHECKSUM_OFFSET = 72,
+  H_REPRESENTATION = 80,
+  H_ELEMENT_SIZE = 84,
+  H_FINISHED = 88,
+  H_CHECKSUM_ALGORITHM = 92,
+  H_HEADER_CRC = 96
+};
+
+// Объявления функций — карта программы.
+
+// Запуск программы и параметры.
+int main(int argc, char **argv);
+static bool parseOptions(int argc, char **argv, Options *options);
+static bool parseFailure(const char *text, FailureEvent *event);
+static int runBaseline(void);
+static int runWithRecovery(Options *options, int worldRank, int worldSize);
+static bool calculationFinished(const CheckpointState *state);
+
+// Разбиение сетки, индексация и память.
+static int min(int a, int b);
+static int max(int a, int b);
+static void blockForRank(int rank, int size, int *firstGlobalLayer,
+                         int *ownedLayerCount);
+static int localLayerIndex(const Grid *grid, int globalI);
+static void checkAllocation(const Grid *grid, const void *ptr);
+static bool initGrid(Grid *grid, MPI_Comm comm);
+static void freeGrid(Grid *grid);
+static void initField(Grid *grid);
+
+// Одна итерация релаксации и MPI-волна.
+static float relax(Grid *grid);
+static void relaxK(Grid *grid);
+static void relaxI(Grid *grid);
+static float relaxJ(Grid *grid);
+static Packet makePacket(int firstLine, int lineCount);
+static void packHalo(const Grid *grid, int firstLayer,
+                     const Packet *packet, float *buffer);
+static void unpackHalo(Grid *grid, int firstLayer,
+                       const Packet *packet, const float *buffer);
+static void exchangeInitialBoundaries(Grid *grid);
+static void receiveLeftBoundary(Grid *grid, const Packet *packet);
+static void relaxIPacket(Grid *grid, const Packet *packet);
+static void sendRightBoundary(Grid *grid, const Packet *packet);
+
+// Сбор поля и итоговая контрольная сумма.
+static Layer *gatherField(const Grid *grid);
+static void printChecksum(const Grid *grid);
+
+// Контрольные точки — запись, чтение и восстановление.
+static bool writeCheckpoint(const Grid *grid, const char *directory,
+                            const CheckpointState *state, int attempt);
+static bool readCheckpoint(const Grid *grid, const char *directory, int step,
+                           CheckpointState *state);
+static CheckpointState restoreLatest(Grid *grid, const char *directory,
+                                     int lastCheckpointStep);
+static void checkpointPath(char path[PATH_MAX], const char *directory, int step);
+static bool openCheckpoint(const Grid *grid, const char *path, int mode,
+                           MPI_File *file);
+static bool allSucceeded(MPI_Comm comm, bool localSuccess);
+static bool transferSucceeded(int result, MPI_Status *status,
+                              MPI_Datatype datatype, int expectedCount);
+
+// Формат файла, смещения и контрольные суммы.
+static bool checkpointFormatSupported(void);
+static uint64_t fieldValues(void);
+static MPI_Offset checksumOffset(void);
+static MPI_Offset checkpointSize(int workerCount);
+static MPI_Offset blockOffset(const Grid *grid);
+static MPI_Offset blockChecksumOffset(const Grid *grid);
+static int ownedValues(const Grid *grid);
+static uint32_t crc32(const void *data, size_t size);
+static uint32_t ownedChecksum(const Grid *grid);
+static void put32(unsigned char *out, uint32_t value);
+static void put64(unsigned char *out, uint64_t value);
+static uint32_t get32(const unsigned char *in);
+static uint64_t get64(const unsigned char *in);
+static uint32_t floatBits(float value);
+static uint64_t doubleBits(double value);
+static float readFloat(const unsigned char *in);
+static double readDouble(const unsigned char *in);
+static void encodeHeader(unsigned char header[HEADER_SIZE], const Grid *grid,
+                         const CheckpointState *state);
+static bool decodeHeader(const unsigned char header[HEADER_SIZE], const Grid *grid,
+                         int expectedStep, CheckpointState *state);
+
+// Управление запуском, резервными процессами и отказами.
+static bool validateRecoveryOptions(const Options *options, int worldRank, int workerCount);
+static bool prepareCheckpointDirectory(const char *directory, int worldRank);
+static void advanceRecoveryIteration(Grid *grid, MPI_Comm workComm,
+                                     CheckpointState *state, int root);
+static bool createWorkers(int worldRank, int workerCount, const int *blockOwners,
+                          MPI_Comm *workComm, Grid *grid);
+static void releaseWorkers(MPI_Comm *workComm, Grid *grid);
+static void broadcastState(CheckpointState *state, int root);
+static int detectFailure(const Options *options, int worldRank,
+                         const int *blockOwners, int completed);
 
 static int min(int a, int b) {
   return a < b ? a : b;
@@ -419,6 +561,7 @@ static void printChecksum(const Grid *grid) {
   free(field);
 }
 
+// Режим без контрольных точек: все запущенные MPI-ранги являются рабочими.
 static int runBaseline(void) {
   Grid grid = {0};
   if (!initGrid(&grid, MPI_COMM_WORLD)) {
@@ -459,55 +602,7 @@ static int runBaseline(void) {
 }
 
 // Контрольные точки и управление логическими отказами на границе итераций.
-#define CHECKPOINT_PERIOD 10
-#define RESERVE_COUNT 2
-#define HEADER_SIZE 128
-#define CHECKPOINT_VERSION 1
-#define FLOAT32_LE 1
-#define CHECKSUM_CRC32 1
-
-typedef struct {
-  int completed;
-  float eps;
-  double computeSeconds;
-} CheckpointState;
-
-typedef struct {
-  int step;
-  int block;
-  bool consumed;
-} FailureEvent;
-
-typedef struct {
-  const char *directory;
-  FailureEvent *events;
-  int eventCount;
-} Options;
-
-// Размещение полей заголовка фиксировано и не зависит от выравнивания
-// C-структур. Неиспользованная часть 128-байтного заголовка зарезервирована.
-enum {
-  H_VERSION = 8,
-  H_HEADER_SIZE = 12,
-  H_COMPLETE = 16,
-  H_N = 20,
-  H_WORKERS = 24,
-  H_STEP = 28,
-  H_ITMAX = 32,
-  H_PACKET_LINES = 36,
-  H_MAXEPS = 40,
-  H_EPS = 44,
-  H_TIME = 48,
-  H_VALUES = 56,
-  H_PAYLOAD_BYTES = 64,
-  H_CHECKSUM_OFFSET = 72,
-  H_REPRESENTATION = 80,
-  H_ELEMENT_SIZE = 84,
-  H_FINISHED = 88,
-  H_CHECKSUM_ALGORITHM = 92,
-  H_HEADER_CRC = 96
-};
-
+// Начальное eps=0 не означает сходимость: нужен хотя бы один полный шаг.
 static bool calculationFinished(const CheckpointState *state) {
   return state->completed >= ITMAX ||
          (state->completed > 0 && state->eps < MAXEPS);
@@ -526,6 +621,8 @@ static uint32_t crc32(const void *data, size_t size) {
   return ~crc;
 }
 
+// Сериализация заголовка в little-endian: сначала записываем младший байт.
+// Формат на диске не зависит от выравнивания полей C-структур.
 static void put32(unsigned char *out, uint32_t value) {
   for (int i = 0; i < 4; ++i) {
     out[i] = (unsigned char)(value >> (8 * i));
@@ -538,6 +635,7 @@ static void put64(unsigned char *out, uint64_t value) {
   }
 }
 
+// Обратное преобразование байтов заголовка в целое число.
 static uint32_t get32(const unsigned char *in) {
   uint32_t value = 0;
   for (int i = 0; i < 4; ++i) {
@@ -554,6 +652,7 @@ static uint64_t get64(const unsigned char *in) {
   return value;
 }
 
+// Сохраняем битовое представление float/double без численного преобразования.
 static uint32_t floatBits(float value) {
   uint32_t bits;
   memcpy(&bits, &value, sizeof bits);
@@ -591,6 +690,8 @@ static bool checkpointFormatSupported(void) {
          doubleBits(1.0) == UINT64_C(0x3ff0000000000000);
 }
 
+// Файл состоит из заголовка, глобального поля и последовательности CRC32.
+// Смещения заданы в байтах (исходное файловое представление MPI_BYTE).
 static uint64_t fieldValues(void) {
   return (uint64_t)N * N * N;
 }
@@ -603,14 +704,18 @@ static MPI_Offset checkpointSize(int workerCount) {
   return checksumOffset() + (MPI_Offset)workerCount * sizeof(uint32_t);
 }
 
+// Глобальный номер первого слоя определяет позицию блока в файле.
+// При замене физического владельца эта позиция сохраняется.
 static MPI_Offset blockOffset(const Grid *grid) {
   return HEADER_SIZE + (MPI_Offset)grid->firstGlobalLayer * N * N * sizeof(float);
 }
 
+// Контрольная сумма блока хранится по индексу его рабочего ранга.
 static MPI_Offset blockChecksumOffset(const Grid *grid) {
   return checksumOffset() + (MPI_Offset)grid->rank * sizeof(uint32_t);
 }
 
+// Число значений для MPI-IO включает только собственные слои.
 static int ownedValues(const Grid *grid) {
   return grid->ownedLayerCount * N * N;
 }
@@ -619,6 +724,8 @@ static uint32_t ownedChecksum(const Grid *grid) {
   return crc32(grid->a[GHOST], (size_t)ownedValues(grid) * sizeof(float));
 }
 
+// Заголовок содержит параметры задачи и состояние расчёта.
+// COMPLETE пишется после сохранения поля, а CRC защищает метаданные.
 static void encodeHeader(unsigned char header[HEADER_SIZE], const Grid *grid,
                          const CheckpointState *state) {
   memset(header, 0, HEADER_SIZE);
@@ -644,6 +751,8 @@ static void encodeHeader(unsigned char header[HEADER_SIZE], const Grid *grid,
   put32(header + H_HEADER_CRC, crc32(header, H_HEADER_CRC));
 }
 
+// Проверяем формат, целостность и совместимость параметров с текущим запуском.
+// Выдаём восстановленное состояние только после всех проверок.
 static bool decodeHeader(const unsigned char header[HEADER_SIZE], const Grid *grid,
                          int expectedStep, CheckpointState *state) {
   if (memcmp(header, "MPIRELAX", 8) != 0 ||
@@ -683,7 +792,9 @@ static bool decodeHeader(const unsigned char header[HEADER_SIZE], const Grid *gr
   return true;
 }
 
-// Все рабочие ранги принимают одинаковое решение об успехе операции.
+// Минимум флагов успеха 0/1 равен единице, только если все ранги успешны.
+// Это позволяет всем участникам одинаково решить, выполнять ли следующую
+// коллективную операцию MPI-IO, чтобы ни один из них не остался в ожидании.
 static bool allSucceeded(MPI_Comm comm, bool localSuccess) {
   int local = localSuccess ? 1 : 0;
   int global;
@@ -691,6 +802,7 @@ static bool allSucceeded(MPI_Comm comm, bool localSuccess) {
   return global != 0;
 }
 
+// Проверяем и код возврата MPI-IO, и точное число переданных элементов.
 static bool transferSucceeded(int result, MPI_Status *status,
                               MPI_Datatype datatype, int expectedCount) {
   if (result != MPI_SUCCESS) {
@@ -707,6 +819,8 @@ static void checkpointPath(char path[PATH_MAX], const char *directory, int step)
   snprintf(path, PATH_MAX, "%s/checkpoint_%04d.bin", directory, step);
 }
 
+// Файл открывают совместно текущие рабочие ранги; ошибки чтения и записи
+// возвращаются приложению для согласованного решения о пригодности файла.
 static bool openCheckpoint(const Grid *grid, const char *path, int mode,
                            MPI_File *file) {
   int result = MPI_File_open(grid->comm, path, mode, MPI_INFO_NULL, file);
@@ -736,12 +850,16 @@ static bool writeCheckpoint(const Grid *grid, const char *directory,
   snprintf(temporary, sizeof temporary, "%s/checkpoint_%04d_%04d.tmp",
            directory, state->completed, attempt);
 
+  // Пишем в уникальное временное имя; предыдущие готовые точки
+  // остаются доступными до успешной публикации новой.
   MPI_File file = MPI_FILE_NULL;
   if (!openCheckpoint(grid, temporary,
                       MPI_MODE_WRONLY | MPI_MODE_CREATE | MPI_MODE_EXCL, &file)) {
     return false;
   }
 
+  // Резервируем точную длину файла, затем записываем непересекающиеся
+  // части глобального поля. a[GHOST] — первый собственный слой процесса.
   bool ok = allSucceeded(grid->comm,
                           MPI_File_set_size(file, checkpointSize(grid->size)) == MPI_SUCCESS);
   if (ok) {
@@ -752,10 +870,12 @@ static bool writeCheckpoint(const Grid *grid, const char *directory,
                       transferSucceeded(result, &status, MPI_FLOAT, ownedValues(grid)));
   }
 
+  // Синхронизируем массив перед записью контрольных сумм.
   if (ok) {
     ok = allSucceeded(grid->comm, MPI_File_sync(file) == MPI_SUCCESS);
   }
 
+  // Каждый рабочий записывает свою CRC32 в таблицу по номеру блока.
   if (ok) {
     uint32_t checksum = ownedChecksum(grid);
     MPI_Status status;
@@ -783,6 +903,8 @@ static bool writeCheckpoint(const Grid *grid, const char *directory,
     ok = allSucceeded(grid->comm, MPI_File_sync(file) == MPI_SUCCESS);
   }
 
+  // Файл закрываем коллективно даже при ошибке предыдущего шага.
+  // Публикация возможна только после успешной синхронизации и закрытия.
   bool closed = allSucceeded(grid->comm, MPI_File_close(&file) == MPI_SUCCESS);
   ok = ok && closed;
   int published = 0;
@@ -793,6 +915,7 @@ static bool writeCheckpoint(const Grid *grid, const char *directory,
       perror("rename checkpoint");
     }
   }
+  // Файл переименовывает рабочий ранг 0; остальные ждут результат rename.
   MPI_Bcast(&published, 1, MPI_INT, 0, grid->comm);
   return published != 0;
 }
@@ -804,6 +927,8 @@ static bool readCheckpoint(const Grid *grid, const char *directory, int step,
   char path[PATH_MAX];
   checkpointPath(path, directory, step);
 
+  // Ранг 0 проверяет наличие и размер готового файла.
+  // Его решение распространяется до коллективного открытия.
   int exists = 0;
   if (grid->rank == 0) {
     struct stat info;
@@ -819,6 +944,7 @@ static bool readCheckpoint(const Grid *grid, const char *directory, int step,
     return false;
   }
 
+  // Все рабочие читают и проверяют один заголовок, прежде чем менять поле.
   unsigned char header[HEADER_SIZE] = {0};
   MPI_Status status;
   int result = MPI_File_read_at_all(file, 0, header, HEADER_SIZE, MPI_BYTE, &status);
@@ -827,6 +953,7 @@ static bool readCheckpoint(const Grid *grid, const char *directory, int step,
                         transferSucceeded(result, &status, MPI_BYTE, HEADER_SIZE) &&
                         decodeHeader(header, grid, step, &restored));
 
+  // Загружаем каждый собственный блок напрямую в локальное поле.
   if (ok) {
     result = MPI_File_read_at_all(file, blockOffset(grid), grid->a[GHOST],
                                  ownedValues(grid), MPI_FLOAT, &status);
@@ -834,6 +961,7 @@ static bool readCheckpoint(const Grid *grid, const char *directory, int step,
                       transferSucceeded(result, &status, MPI_FLOAT, ownedValues(grid)));
   }
 
+  // Повреждение даже одного блока приводит к отклонению всей точки.
   if (ok) {
     uint32_t storedChecksum;
     result = MPI_File_read_at_all(file, blockChecksumOffset(grid),
@@ -844,6 +972,8 @@ static bool readCheckpoint(const Grid *grid, const char *directory, int step,
   }
 
   bool closed = allSucceeded(grid->comm, MPI_File_close(&file) == MPI_SUCCESS);
+  // Восстановленные метаданные принимаем после успешной проверки данных.
+  // При ошибке restoreLatest попробует предыдущую версию.
   if (ok && closed) {
     *state = restored;
     return true;
@@ -854,9 +984,9 @@ static bool readCheckpoint(const Grid *grid, const char *directory, int step,
 // Ищем от последней опубликованной версии к более ранним.
 // Если до отказа ещё нет подходящей точки, повторяем исходную инициализацию.
 static CheckpointState restoreLatest(Grid *grid, const char *directory,
-                                     int latestStep) {
+                                     int lastCheckpointStep) {
   CheckpointState state = {0};
-  for (int step = latestStep; step > 0; step -= CHECKPOINT_PERIOD) {
+  for (int step = lastCheckpointStep; step > 0; step -= CHECKPOINT_PERIOD) {
     if (readCheckpoint(grid, directory, step, &state)) {
       return state;
     }
@@ -889,6 +1019,8 @@ static bool parseFailure(const char *text, FailureEvent *event) {
   return true;
 }
 
+// Аргументы позволяют создать новый каталог и запланировать отказы.
+// Для одного шага допускается только одно событие.
 static bool parseOptions(int argc, char **argv, Options *options) {
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--checkpoint-dir") == 0 && i + 1 < argc &&
@@ -918,15 +1050,18 @@ static bool parseOptions(int argc, char **argv, Options *options) {
 // Создаём коммуникатор в порядке логических блоков, а не физических рангов.
 // Резервные и выбывшие процессы получают MPI_COMM_NULL и управляют расчётом
 // только через MPI_COMM_WORLD. initGrid видит прежнее число рабочих рангов.
-static bool createWorkers(int worldRank, int workerCount, const int *owners,
+static bool createWorkers(int worldRank, int workerCount, const int *blockOwners,
                           MPI_Comm *workComm, Grid *grid) {
   int block = MPI_UNDEFINED;
   for (int i = 0; i < workerCount; ++i) {
-    if (owners[i] == worldRank) {
+    if (blockOwners[i] == worldRank) {
       block = i;
       break;
     }
   }
+  // color=0 объединяет владельцев блоков, key=block сортирует их по i.
+  // Резерв, занявший блок 1, получит рабочий ранг 1.
+  // MPI_UNDEFINED исключает резервные и выбывшие ранги из рабочей группы.
   MPI_Comm_split(MPI_COMM_WORLD, block == MPI_UNDEFINED ? MPI_UNDEFINED : 0,
                  block == MPI_UNDEFINED ? 0 : block, workComm);
   bool ok = true;
@@ -936,6 +1071,8 @@ static bool createWorkers(int worldRank, int workerCount, const int *owners,
   return allSucceeded(MPI_COMM_WORLD, ok);
 }
 
+// Старые рабочие, в том числе логически выбывающий ранг, освобождают
+// только свой рабочий коммуникатор. Управляющий MPI_COMM_WORLD сохраняется.
 static void releaseWorkers(MPI_Comm *workComm, Grid *grid) {
   if (*workComm != MPI_COMM_NULL) {
     freeGrid(grid);
@@ -943,6 +1080,8 @@ static void releaseWorkers(MPI_Comm *workComm, Grid *grid) {
   }
 }
 
+// Все исходные ранги получают состояние, прочитанное новым рабочим корнем.
+// root — физический владелец блока 0, который мог измениться после отказа.
 static void broadcastState(CheckpointState *state, int root) {
   MPI_Bcast(&state->completed, 1, MPI_INT, root, MPI_COMM_WORLD);
   MPI_Bcast(&state->eps, 1, MPI_FLOAT, root, MPI_COMM_WORLD);
@@ -952,24 +1091,27 @@ static void broadcastState(CheckpointState *state, int root) {
 // В сценарии логического отказа только выбранный владелец блока сообщает
 // о событии. Все исходные ранги получают один номер события через управление.
 static int detectFailure(const Options *options, int worldRank,
-                         const int *owners, int completed) {
+                         const int *blockOwners, int completed) {
+  // Кодируем отсутствие события нулём, а найденный индекс i как i+1.
+  // Это позволяет согласовать событие через MPI_MAX даже при i=0.
   int localEvent = 0;
   for (int i = 0; i < options->eventCount; ++i) {
     const FailureEvent *event = &options->events[i];
     if (!event->consumed && event->step == completed &&
-        owners[event->block] == worldRank) {
+        blockOwners[event->block] == worldRank) {
       localEvent = i + 1;
     }
   }
   int globalEvent;
   MPI_Allreduce(&localEvent, &globalEvent, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  // Возвращаем -1 при отсутствии отказа или индекс события в events.
   return globalEvent - 1;
 }
 
-// Сначала три фазы и согласование eps, затем проверка отказа и возможная
-// контрольная точка. Резервные ранги ждут управляющих коллективных операций.
-static int runWithRecovery(Options *options, int worldRank, int worldSize) {
-  int workerCount = worldSize - RESERVE_COUNT;
+// Проверяем совместимость параметров на всех физических рангах, пока
+// рабочий коммуникатор ещё не создан. Соседи должны владеть четырьмя слоями.
+static bool validateRecoveryOptions(const Options *options, int worldRank,
+                                    int workerCount) {
   bool valid = workerCount > 0 && checkpointFormatSupported() &&
                N >= 9 && (size_t)N * N * N <= INT_MAX &&
                ITMAX >= 1 && PACKET_LINES >= 1 &&
@@ -980,42 +1122,94 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
       valid = false;
     }
   }
-  if (!allSucceeded(MPI_COMM_WORLD, valid)) {
-    if (worldRank == 0) {
-      fprintf(stderr, "Invalid checkpoint configuration (two reserve ranks required)\n");
-    }
-    return EXIT_FAILURE;
+  bool globallyValid = allSucceeded(MPI_COMM_WORLD, valid);
+  if (!globallyValid && worldRank == 0) {
+    fprintf(stderr, "Invalid checkpoint configuration (two reserve ranks required)\n");
   }
+  return globallyValid;
+}
 
-  // Новый каталог для каждого запуска: чужие или старые контрольные точки
-  // не могут попасть в список версий текущего расчёта.
+// Новый каталог создаёт физический ранг 0. Если попытка неудачна,
+// все ранги получают одинаковый статус и завершают запуск.
+static bool prepareCheckpointDirectory(const char *directory, int worldRank) {
   int directoryCreated = 0;
   if (worldRank == 0) {
-    directoryCreated = mkdir(options->directory, 0755) == 0;
+    directoryCreated = mkdir(directory, 0755) == 0;
     if (!directoryCreated) {
       perror("mkdir checkpoint directory");
     }
   }
   MPI_Bcast(&directoryCreated, 1, MPI_INT, 0, MPI_COMM_WORLD);
-  if (!directoryCreated) {
+  return directoryCreated != 0;
+}
+
+// Один полный вычислительный шаг в режиме с резервами.
+// Рабочие выполняют проходы k, i, j, остальные ранги ждут управляющего обмена.
+static void advanceRecoveryIteration(Grid *grid, MPI_Comm workComm,
+                                     CheckpointState *state, int root) {
+  double localSeconds = 0.;
+  if (workComm != MPI_COMM_NULL) {
+    double iterationStart = MPI_Wtime();
+    state->eps = relax(grid);
+    localSeconds = MPI_Wtime() - iterationStart;
+  }
+
+  // Рабочее значение eps становится известно резервным и выбывшим рангам.
+  // root — физический владелец логического блока 0, а не всегда мировой ранг 0.
+  MPI_Bcast(&state->eps, 1, MPI_FLOAT, root, MPI_COMM_WORLD);
+
+  // localSeconds=0 у нерабочих рангов, так что максимум — время самого
+  // медленного рабочего. После общего согласия увеличиваем номер шага.
+  double iterationSeconds;
+  MPI_Allreduce(&localSeconds, &iterationSeconds, 1, MPI_DOUBLE, MPI_MAX,
+                MPI_COMM_WORLD);
+  state->computeSeconds += iterationSeconds;
+  ++state->completed;
+}
+
+// Главный сценарий отказоустойчивости. Все исходные ранги выполняют
+// одинаковую последовательность управляющих действий. Только участники
+// workComm выполняют вычислительный алгоритм и MPI-IO.
+//
+// Цикл управления:
+//  1. Завершить полную итерацию k -> i -> j и согласовать eps.
+//  2. Проверить отказ. Если он произошёл, заменить владельца блока,
+//     пересоздать рабочий коммуникатор и откатиться к контрольной точке.
+//  3. Если отказа нет, сохранить точку при достижении периода записи.
+//  4. Продолжить либо завершить вычисления по eps/ITMAX.
+static int runWithRecovery(Options *options, int worldRank, int worldSize) {
+  // Например, при worldSize=5 имеем три рабочих и два резервных процесса.
+  int workerCount = worldSize - RESERVE_COUNT;
+  if (!validateRecoveryOptions(options, worldRank, workerCount)) {
+    return EXIT_FAILURE;
+  }
+  if (!prepareCheckpointDirectory(options->directory, worldRank)) {
     return EXIT_FAILURE;
   }
 
-  int *owners = malloc((size_t)workerCount * sizeof *owners);
-  if (!allSucceeded(MPI_COMM_WORLD, owners != NULL)) {
-    free(owners);
+  // blockOwners[блок] = физический ранг владельца.
+  // При P=3 таблица сначала [0,1,2], а после отказа блока 1 — [0,3,2].
+  // Она одинакова у всех процессов и не откатывается вместе с численным полем.
+  int *blockOwners = malloc((size_t)workerCount * sizeof *blockOwners);
+  if (!allSucceeded(MPI_COMM_WORLD, blockOwners != NULL)) {
+    free(blockOwners);
     return EXIT_FAILURE;
   }
   for (int i = 0; i < workerCount; ++i) {
-    owners[i] = i;
+    blockOwners[i] = i;
   }
-  int nextReserve = workerCount;
-  int latestStep = 0;
-  int writeAttempt = 0;
+  // Ранги от workerCount до worldSize-1 дожидаются назначения блока.
+  int nextReserveRank = workerCount;
+  // Ноль означает, что готовых контрольных точек пока нет.
+  int lastCheckpointStep = 0;
+  // Номер попытки обеспечивает уникальность временного файла после отката.
+  int checkpointAttempt = 0;
 
+  // Локальный массив получают только рабочие. Резерв выделит его после
+  // назначения блока и включения в новый рабочий коммуникатор.
   Grid grid = {0};
   MPI_Comm workComm = MPI_COMM_NULL;
-  if (!createWorkers(worldRank, workerCount, owners, &workComm, &grid)) {
+  if (!createWorkers(worldRank, workerCount, blockOwners, &workComm, &grid)) {
     MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
     return EXIT_FAILURE;
   }
@@ -1033,27 +1227,20 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
   bool success = true;
 
   while (!calculationFinished(&state)) {
-    double localSeconds = 0.;
-    if (workComm != MPI_COMM_NULL) {
-      double iterationStart = MPI_Wtime();
-      state.eps = relax(&grid);
-      localSeconds = MPI_Wtime() - iterationStart;
-    }
-    MPI_Bcast(&state.eps, 1, MPI_FLOAT, owners[0], MPI_COMM_WORLD);
+    // 1. Вычисляем полный шаг и согласуем состояние всех исходных рангов.
+    advanceRecoveryIteration(&grid, workComm, &state, blockOwners[0]);
 
-    double iterationSeconds;
-    MPI_Allreduce(&localSeconds, &iterationSeconds, 1, MPI_DOUBLE, MPI_MAX,
-                  MPI_COMM_WORLD);
-    state.computeSeconds += iterationSeconds;
-    ++state.completed;
-
-    int eventIndex = detectFailure(options, worldRank, owners, state.completed);
+    // 2. Проверка отказа выполняется после завершения обменов волны
+    // и редукции eps. На этой границе можно безопасно сменить состав рабочих.
+    int eventIndex = detectFailure(options, worldRank, blockOwners, state.completed);
     if (eventIndex >= 0) {
       FailureEvent *event = &options->events[eventIndex];
+      // При восстановлении поле и номер шага откатываются, а признак consumed
+      // сохраняется, поэтому то же запланированное событие не сработает дважды.
       event->consumed = true;
-      int failedRank = owners[event->block];
+      int failedRank = blockOwners[event->block];
 
-      if (nextReserve == worldSize) {
+      if (nextReserveRank == worldSize) {
         if (worldRank == 0) {
           fprintf(stderr, "NO_RESERVE step=%d block=%d failed_world=%d\n",
                   state.completed, event->block, failedRank);
@@ -1062,7 +1249,9 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
         break;
       }
 
-      int replacement = nextReserve++;
+      // Берём первый свободный резерв. Выбывший ранг сохраняет участие
+      // в управлении, но никогда больше не будет владельцем блока.
+      int replacement = nextReserveRank++;
       if (worldRank == 0) {
         printf("FAIL step=%d block=%d failed_world=%d replacement_world=%d\n",
                state.completed, event->block, failedRank, replacement);
@@ -1071,8 +1260,10 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
       // Все старые рабочие, включая логически отказавший ранг, уже закончили
       // обмены текущей итерации. Освобождаем рабочий коммуникатор и память.
       releaseWorkers(&workComm, &grid);
-      owners[event->block] = replacement;
-      if (!createWorkers(worldRank, workerCount, owners, &workComm, &grid)) {
+      // Меняем физического владельца, сохраняя номер логического блока.
+      // При пересоздании workComm его место в волне останется прежним.
+      blockOwners[event->block] = replacement;
+      if (!createWorkers(worldRank, workerCount, blockOwners, &workComm, &grid)) {
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
         return EXIT_FAILURE;
       }
@@ -1080,26 +1271,36 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
       // Все новые рабочие читают одну версию. Таблица владельцев и список уже
       // произошедших отказов остаются актуальными и не откатываются.
       if (workComm != MPI_COMM_NULL) {
-        state = restoreLatest(&grid, options->directory, latestStep);
+        state = restoreLatest(&grid, options->directory, lastCheckpointStep);
       }
-      broadcastState(&state, owners[0]);
-      latestStep = state.completed;
+      // Новый владелец блока 0 сообщает всем номер принятой точки.
+      // Если последняя версия повреждена, будет выбран более ранний шаг.
+      broadcastState(&state, blockOwners[0]);
+      lastCheckpointStep = state.completed;
 
       if (worldRank == 0) {
         printf("RESTORE checkpoint=%d next=%d\n", state.completed, state.completed + 1);
       }
+      // Возвращаемся к началу цикла: следующая итерация — сохранённый шаг + 1.
+      // В этой ветке отброшенное состояние не записывается.
       continue;
     }
 
+    // 3. Если отказа нет, сохраняем точку после каждого десятого шага.
+    // При отказе ровно в момент плановой записи сначала выполняется откат,
+    // а новая точка может быть записана после повторного расчёта шага.
     if (state.completed % CHECKPOINT_PERIOD == 0) {
-      ++writeAttempt;
+      ++checkpointAttempt;
       int published = 0;
       if (workComm != MPI_COMM_NULL) {
-        published = writeCheckpoint(&grid, options->directory, &state, writeAttempt);
+        published = writeCheckpoint(&grid, options->directory, &state, checkpointAttempt);
       }
-      MPI_Bcast(&published, 1, MPI_INT, owners[0], MPI_COMM_WORLD);
+      // В MPI-IO участвуют только рабочие. Результат публикации точки
+      // доводим до всех рангов, чтобы они вместе обновили lastCheckpointStep.
+      // При неудачной записи предыдущая опубликованная точка остаётся валидной.
+      MPI_Bcast(&published, 1, MPI_INT, blockOwners[0], MPI_COMM_WORLD);
       if (published) {
-        latestStep = state.completed;
+        lastCheckpointStep = state.completed;
       }
       if (worldRank == 0) {
         printf("%s step=%d\n", published ? "CHECKPOINT" : "CHECKPOINT_FAILED",
@@ -1108,9 +1309,13 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
     }
   }
 
+  // Полное время запуска включает MPI-IO, управление, откаты и повторные
+  // вычисления. В отличие от state.computeSeconds оно не откатывается.
   double localTime = MPI_Wtime() - start;
   double maxTime;
-  MPI_Reduce(&localTime, &maxTime, 1, MPI_DOUBLE, MPI_MAX, owners[0], MPI_COMM_WORLD);
+  MPI_Reduce(&localTime, &maxTime, 1, MPI_DOUBLE, MPI_MAX, blockOwners[0], MPI_COMM_WORLD);
+  // Итоговый массив принадлежит текущему рабочему составу.
+  // Рабочий ранг 0 может быть другим физическим MPI-рангом после замены.
   if (success && workComm != MPI_COMM_NULL) {
     if (grid.rank == 0) {
       printf("N=%d  P=%d  B=%d  iterations=%d  eps=%.9g\n",
@@ -1123,8 +1328,10 @@ static int runWithRecovery(Options *options, int worldRank, int worldSize) {
     }
   }
 
+  // Рабочие освобождают свою память и коммуникатор. Все исходные ранги
+  // возвращаются в main, где согласованно вызывают MPI_Finalize.
   releaseWorkers(&workComm, &grid);
-  free(owners);
+  free(blockOwners);
   return success ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
@@ -1135,6 +1342,8 @@ int main(int argc, char **argv) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &size);
 
+  // Все исходные ранги разбирают одинаковые аргументы и согласуют успех,
+  // чтобы ни один из них не начал MPI-операции при ошибке параметров.
   Options options = {0};
   options.events = calloc((size_t)argc, sizeof *options.events);
   int result = EXIT_FAILURE;
