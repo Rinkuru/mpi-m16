@@ -3,6 +3,7 @@
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifndef N
 #define N 66
@@ -10,6 +11,10 @@
 
 #ifndef ITMAX
 #define ITMAX 100
+#endif
+
+#ifndef PACKET_LINES
+#define PACKET_LINES 512
 #endif
 
 #define MAXEPS 1e-8f
@@ -20,6 +25,14 @@
 #define HALO_COUNT (GHOST * LINE_COUNT)
 
 typedef float Layer[N][N];
+
+typedef struct {
+  int firstJ;
+  int lastJ;
+  int firstK;
+  int lastK;
+  int lineCount;
+} Packet;
 
 typedef struct {
   MPI_Comm comm;
@@ -94,25 +107,44 @@ static void relaxK(Grid *grid) {
   }
 }
 
-// Один пакет включает все внутренние линии (j,k) четырёх слоёв.
-static void packHalo(const Grid *grid, int firstLayer, float *buffer) {
+// Линии нумеруются по j, затем по k. Последний пакет может быть неполным.
+static Packet makePacket(int firstLine, int lineCount) {
+  int lastLine = firstLine + lineCount - 1;
+  Packet packet = {
+    .firstJ = firstLine / (N - 2) + 1,
+    .lastJ = lastLine / (N - 2) + 1,
+    .firstK = firstLine % (N - 2) + 1,
+    .lastK = lastLine % (N - 2) + 1,
+    .lineCount = lineCount
+  };
+  return packet;
+}
+
+// Упаковываем точки пакета четырёх слоёв в порядке i, j, k.
+static void packHalo(const Grid *grid, int firstLayer,
+                     const Packet *packet, float *buffer) {
   int pos = 0;
   for (int i = firstLayer; i < firstLayer + GHOST; ++i) {
-    for (int j = 1; j <= N - 2; ++j) {
-      for (int k = 1; k <= N - 2; ++k) {
-        buffer[pos++] = grid->a[i][j][k];
-      }
+    for (int j = packet->firstJ; j <= packet->lastJ; ++j) {
+      int firstK = j == packet->firstJ ? packet->firstK : 1;
+      int lastK = j == packet->lastJ ? packet->lastK : N - 2;
+      int count = lastK - firstK + 1;
+      memcpy(buffer + pos, &grid->a[i][j][firstK], (size_t)count * sizeof(float));
+      pos += count;
     }
   }
 }
 
-static void unpackHalo(Grid *grid, int firstLayer, const float *buffer) {
+static void unpackHalo(Grid *grid, int firstLayer,
+                       const Packet *packet, const float *buffer) {
   int pos = 0;
   for (int i = firstLayer; i < firstLayer + GHOST; ++i) {
-    for (int j = 1; j <= N - 2; ++j) {
-      for (int k = 1; k <= N - 2; ++k) {
-        grid->a[i][j][k] = buffer[pos++];
-      }
+    for (int j = packet->firstJ; j <= packet->lastJ; ++j) {
+      int firstK = j == packet->firstJ ? packet->firstK : 1;
+      int lastK = j == packet->lastJ ? packet->lastK : N - 2;
+      int count = lastK - firstK + 1;
+      memcpy(&grid->a[i][j][firstK], buffer + pos, (size_t)count * sizeof(float));
+      pos += count;
     }
   }
 }
@@ -123,8 +155,9 @@ static void exchangeRight(Grid *grid) {
     return;
   }
 
+  Packet allLines = makePacket(0, LINE_COUNT);
   if (grid->left != MPI_PROC_NULL) {
-    packHalo(grid, GHOST, grid->sendBuffer);
+    packHalo(grid, GHOST, &allLines, grid->sendBuffer);
   }
 
   MPI_Sendrecv(grid->sendBuffer, HALO_COUNT, MPI_FLOAT, grid->left, TAG_RIGHT,
@@ -132,39 +165,48 @@ static void exchangeRight(Grid *grid) {
                grid->comm, MPI_STATUS_IGNORE);
 
   if (grid->right != MPI_PROC_NULL) {
-    unpackHalo(grid, GHOST + grid->localN, grid->recvBuffer);
+    unpackHalo(grid, GHOST + grid->localN, &allLines, grid->recvBuffer);
   }
 }
 
-// Второй проход: ждём обновлённую левую границу, затем считаем свои слои.
+// Второй проход: пакеты независимых линий идут волной слева направо.
 static void relaxI(Grid *grid) {
   Layer *a = grid->a;
   int begin = max(grid->iStart, 4);
   int end = min(grid->iStart + grid->localN - 1, N - 5);
+  int packetSize = min(PACKET_LINES, LINE_COUNT);
 
-  if (grid->left != MPI_PROC_NULL) {
-    MPI_Recv(grid->recvBuffer, HALO_COUNT, MPI_FLOAT, grid->left, TAG_LEFT,
-             grid->comm, MPI_STATUS_IGNORE);
-    unpackHalo(grid, 0, grid->recvBuffer);
-  }
+  for (int firstLine = 0; firstLine < LINE_COUNT; firstLine += packetSize) {
+    Packet packet = makePacket(firstLine, min(packetSize, LINE_COUNT - firstLine));
+    int count = GHOST * packet.lineCount;
 
-  for (int globalI = begin; globalI <= end; ++globalI) {
-    int i = globalI - grid->iStart + GHOST;
-    for (int j = 1; j <= N - 2; ++j) {
-      for (int k = 1; k <= N - 2; ++k) {
-        a[i][j][k] = (a[i-1][j][k] + a[i+1][j][k] +
-                      a[i-2][j][k] + a[i+2][j][k] +
-                      a[i-3][j][k] + a[i+3][j][k] +
-                      a[i-4][j][k] + a[i+4][j][k]) / 8.;
+    if (grid->left != MPI_PROC_NULL) {
+      MPI_Recv(grid->recvBuffer, count, MPI_FLOAT, grid->left, TAG_LEFT,
+               grid->comm, MPI_STATUS_IGNORE);
+      unpackHalo(grid, 0, &packet, grid->recvBuffer);
+    }
+
+    // Внутри каждой линии сохраняем возрастающий порядок i.
+    for (int globalI = begin; globalI <= end; ++globalI) {
+      int i = globalI - grid->iStart + GHOST;
+      for (int j = packet.firstJ; j <= packet.lastJ; ++j) {
+        int firstK = j == packet.firstJ ? packet.firstK : 1;
+        int lastK = j == packet.lastJ ? packet.lastK : N - 2;
+        for (int k = firstK; k <= lastK; ++k) {
+          a[i][j][k] = (a[i-1][j][k] + a[i+1][j][k] +
+                        a[i-2][j][k] + a[i+2][j][k] +
+                        a[i-3][j][k] + a[i+3][j][k] +
+                        a[i-4][j][k] + a[i+4][j][k]) / 8.;
+        }
       }
     }
-  }
 
-  // Сосед справа получает уже вычисленную часть линии.
-  if (grid->right != MPI_PROC_NULL) {
-    packHalo(grid, grid->localN, grid->sendBuffer);
-    MPI_Ssend(grid->sendBuffer, HALO_COUNT, MPI_FLOAT, grid->right, TAG_LEFT,
-              grid->comm);
+    // Передаём готовые значения текущего пакета следующему процессу.
+    if (grid->right != MPI_PROC_NULL) {
+      packHalo(grid, grid->localN, &packet, grid->sendBuffer);
+      MPI_Ssend(grid->sendBuffer, count, MPI_FLOAT, grid->right, TAG_LEFT,
+                grid->comm);
+    }
   }
 }
 
@@ -263,11 +305,11 @@ int main(int argc, char **argv) {
   MPI_Comm_size(grid.comm, &grid.size);
 
   // При обмене только с ближайшими соседями нужно не менее четырёх слоёв.
-  if (N < 9 || (size_t)N * N * N > INT_MAX || ITMAX < 1 ||
+  if (N < 9 || (size_t)N * N * N > INT_MAX || ITMAX < 1 || PACKET_LINES < 1 ||
       (grid.size > 1 && N / grid.size < GHOST)) {
     if (grid.rank == 0) {
-      fprintf(stderr, "Invalid N, ITMAX or process count: N=%d ITMAX=%d P=%d\n",
-              N, ITMAX, grid.size);
+      fprintf(stderr, "Invalid N, ITMAX, packet size or process count: N=%d ITMAX=%d B=%d P=%d\n",
+              N, ITMAX, PACKET_LINES, grid.size);
     }
     MPI_Finalize();
     return EXIT_FAILURE;
@@ -304,8 +346,8 @@ int main(int argc, char **argv) {
   MPI_Reduce(&elapsed, &maxTime, 1, MPI_DOUBLE, MPI_MAX, 0, grid.comm);
 
   if (grid.rank == 0) {
-    printf("N=%d  P=%d  iterations=%d  eps=%.9g\n",
-           N, grid.size, completed, eps);
+    printf("N=%d  P=%d  B=%d  iterations=%d  eps=%.9g\n",
+           N, grid.size, min(PACKET_LINES, LINE_COUNT), completed, eps);
   }
   verify(&grid);
   if (grid.rank == 0) {
