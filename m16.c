@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define N 15000 // Размер блока матрицы и сегмента вектора.
+#define N 10000 // Размер блока матрицы и сегмента вектора.
 #define GRID 4 // Размер сети M16 по каждой координате.
 #define PROCESS_COUNT (GRID * GRID)
 #define TOTAL_SIZE (GRID * N)
